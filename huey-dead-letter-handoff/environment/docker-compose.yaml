@@ -1,0 +1,15 @@
+services:
+  main:
+    depends_on:
+      workplace:
+        condition: service_healthy
+  workplace:
+    build:
+      context: ./workplace
+    mem_limit: 128m
+    cpus: 0.5
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8172/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20

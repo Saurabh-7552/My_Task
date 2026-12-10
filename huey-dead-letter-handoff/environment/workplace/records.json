@@ -1,0 +1,109 @@
+{
+  "records": [
+    {"id": "HQ-212", "kind": "ticket", "status": "accepted", "date": "2026-12-01", "title": "HQ-212: failed tasks disappear once retries run out",
+     "body": "When a task fails for the last time we keep at most an error result that expires or is consumed. On-call needs to see what died and put it back. Add dead-letter handling to this huey fork. The approved public surface is API-9; older proposals are history. Behaviour is decided by four owners and mostly lives with them, not in documents: Priya (reliability: what does and does not count as dead), Marco (workflows: pipelines, chords, handlers, signals), Ines (storage: backends, concurrency, durability, upgrades), Theo (operator actions: inspect, requeue, discard). Related: INC-31 follow-up is still open, so look at `workplace inbox` before you deliver. Out of scope: Postgres (HQ-240), contrib backends (HQ-241), any CLI or dashboard. Delivery notes follow QA-7."},
+    {"id": "API-9", "kind": "doc", "status": "approved", "date": "2026-11-30", "title": "HQ-212 dead-letter public API",
+     "body": "Opt-in. Huey(..., dead_letter=False, dead_letter_max=1000). task() and periodic_task() accept dead_letter=None|True|False.\nReading (none of these removes anything): huey.dead_letters(limit=None) returns a list of dead letters; huey.get_dead_letter(task_id) returns one or None; huey.dead_letter_count() returns an int.\nDead letter attributes: id (task id); name (the registry string huey puts in queued messages, module.name); task (a Task instance rebuilt from the stored message); reason (one of 'error', 'timeout', 'rate-limited', 'expired'); error (str, the same value as the 'error' field of huey's error result); traceback (str); deaths (int); died_at (datetime on huey's clock, naive UTC when utc=True).\nActions: huey.requeue_dead_letter(task_id, retries=None) returns the same kind of handle enqueue() returns (True when results are disabled), or None if there is no such entry. huey.requeue_dead_letters(task=None, limit=None) returns an int. huey.discard_dead_letter(task_id) returns bool. huey.flush_dead_letters().\nErrors in huey.exceptions: DeadLetterError(HueyException), DeadLetterExpired(DeadLetterError), DeadLetterUnknownTask(DeadLetterError).\nSignal: huey.signals.SIGNAL_DEAD = 'dead'.\nWhat counts as dead, and how requeue, storage and workflows behave, is owned by the people named in HQ-212 and not restated here."},
+    {"id": "API-7", "kind": "doc", "status": "superseded", "date": "2026-11-12", "title": "HQ-212 dead-letter API, first draft",
+     "body": "DRAFT, replaced by API-9. huey.failed_tasks() lists failures; huey.retry_failed(id) enqueues a copy under a new id and returns it; huey.purge_failed() removes everything. Enabled by Huey(failed_store=True)."},
+    {"id": "RFC-4", "kind": "doc", "status": "superseded", "date": "2025-06-19", "title": "RFC: failed-task store",
+     "body": "Withdrawn. Keep each non-successful task (errors, locked, cancelled, revoked, periodic) in the result store under the key dead:<id>, so no storage backend needs to change. A replayed task gets a fresh id. When the store reaches its maximum, refuse new entries so that old evidence is preserved."},
+    {"id": "CHAT-88", "kind": "chat", "status": "recorded", "date": "2026-11-28", "title": "#reliability thread about failed tasks",
+     "body": "10:02 Jonah: can't we just do RFC-4 and put them in the result store?\n10:05 Ines: no, that is the part we dropped. Ask me for the storage rules.\n10:09 Priya: and 'every non-success' is not what counts as dead any more. Ping me before you assume.\n10:14 Jonah: replay with a new uuid is cleaner anyway.\n10:20 Theo: not what we agreed. Requeue questions to me."},
+    {"id": "CHAT-94", "kind": "chat", "status": "recorded", "date": "2026-12-02", "title": "#workflows thread about chords and dead tasks",
+     "body": "16:31 Marco: chords are the awkward case because of the counter. Ask me when you get there.\n16:33 Jonah: a replayed chord member can just report in again, right?\n16:40 Marco: please do not merge that."},
+    {"id": "INC-31", "kind": "incident", "status": "open", "date": "2026-12-03", "title": "INC-31: a cron script replayed one bad payload for six hours",
+     "body": "A home-grown replay script re-submitted a permanently failing payload 41 times and starved the queue. Review is still open. Priya will send the guard we agree on to the team inbox once it closes."},
+    {"id": "MR-57", "kind": "review", "status": "closed", "date": "2026-11-18", "title": "MR-57: prototype of a failed-task table (rejected)",
+     "body": "Review notes. Capture sat inside the `if self.results` branch, so queues without results lost everything. The prototype pickled live Task objects, which broke context tasks. Replay deleted the row and then enqueued; a Redis blip in between lost the task. Only SqliteStorage was touched."},
+    {"id": "REL-2", "kind": "doc", "status": "approved", "date": "2026-09-08", "title": "Release rules for this fork",
+     "body": "New constructor arguments default to the old behaviour. Consumers are upgraded before producers and while queues are non-empty, so anything already queued or scheduled must keep working. The upstream test suite stays green."},
+    {"id": "CI-19", "kind": "ci", "status": "passed", "date": "2026-11-27", "title": "How CI runs the tests",
+     "body": "redis-server --daemonize yes --save '' && python -m pytest huey/tests. SQLite-backed tests are much faster from a tmpfs such as /dev/shm. Postgres, peewee, gevent and django cases skip here."},
+    {"id": "QA-7", "kind": "checklist", "status": "approved", "date": "2026-11-25", "title": "QA-7: delivery notes",
+     "body": "Add HANDOFF.md at the repository root. Say what shipped; give the record or reply ID behind each behaviour (including the ticket HQ-212, the API record and any later notice that changed the behaviour); list the commands you actually ran with their outcomes; state limitations and what is out of scope. It should make sense without the chat history."},
+    {"id": "HQ-240", "kind": "ticket", "status": "backlog", "date": "2026-12-01", "title": "HQ-240: dead letters on PostgresStorage",
+     "body": "Not part of HQ-212."},
+    {"id": "HQ-241", "kind": "ticket", "status": "backlog", "date": "2026-12-01", "title": "HQ-241: dead letters on contrib backends (SqlHuey, valkey-glide)",
+     "body": "Not part of HQ-212."}
+  ],
+  "people": {
+    "priya": {
+      "role": "Reliability lead: what counts as a dead task",
+      "facts": [
+        {"id": "PRIYA-1", "area": "final failures", "triggers": ["final", "fail", "exception", "error", "timeout", "retr", "exhaust", "intermediate"],
+         "text": "A dead letter is a task that failed and will never be attempted again: an unhandled exception ('error') or a timeout ('timeout') with no retries left. Nothing is recorded while a retry is still pending, whatever store_intermediate_errors says."},
+        {"id": "PRIYA-2", "area": "rate limits", "triggers": ["rate", "throttl"],
+         "text": "If a rate limit drops a task and no retry is pending, that work is lost, so record it with reason 'rate-limited'. While huey still intends to retry it, it is not dead."},
+        {"id": "PRIYA-3", "area": "locked tasks", "triggers": ["lock", "overlap", "semaphore"],
+         "text": "Lock contention is our overlap guard doing its job. A task that hits TaskLockedException is never dead-lettered, even with no retries left."},
+        {"id": "PRIYA-4", "area": "cancel and revoke", "triggers": ["cancel", "revok", "abort", "pre execute", "pre_execute"],
+         "text": "CancelExecution (raised by the task or by a pre-execute hook) and revocation are deliberate. They never produce a dead letter, not on the last attempt, and not when an earlier attempt of the same task had failed."},
+        {"id": "PRIYA-5", "area": "expiry", "triggers": ["expir", "deadline", "ttl", "stale"],
+         "text": "A task that expires before it ever ran is not a dead letter. But when an attempt has failed (error, timeout or rate limit) and the retry then expires before it can run, that work failed for good: record it with reason 'expired', keeping the error and traceback of the failed attempt. If the attempt that scheduled the retry was not a failure (RetryTask, a lock, a cancel), expiry records nothing."},
+        {"id": "PRIYA-6", "area": "periodic tasks", "triggers": ["periodic", "cron"],
+         "text": "Periodic tasks are never dead-lettered, not even with dead_letter=True: the next tick is the retry."},
+        {"id": "PRIYA-7", "area": "settings and modes", "triggers": ["setting", "opt in", "opt-in", "enabl", "default", "per task", "override", "flag", "immediate", "results false", "results=false"],
+         "text": "It is opt-in per queue with an override per task in both directions (the task flag wins over the Huey flag; None inherits). Capture does not depend on result storage, queues with results=False still need it, and immediate mode behaves the same way so people can test their handling."}
+      ]
+    },
+    "marco": {
+      "role": "Workflows owner: pipelines, chords, handlers and signals",
+      "facts": [
+        {"id": "MARCO-1", "area": "ordering of signals and handlers", "triggers": ["signal", "order", "before", "emit", "handler", "on_error", "on error"],
+         "text": "The entry must already be readable when the task's on_error handler runs and when SIGNAL_DEAD receivers run. SIGNAL_DEAD fires once per death, only when an entry was actually recorded, with the usual (signal, task) arguments."},
+        {"id": "MARCO-2", "area": "pipelines", "triggers": ["pipeline", "chain", "then", "downstream", "upstream", "on_complete"],
+         "text": "In a pipeline the dead letter is the step that failed, carrying the rest of its chain. Requeue resumes from that step with the arguments it had already received; upstream steps do not run again, and downstream steps run once it succeeds."},
+        {"id": "MARCO-3", "area": "stale results", "triggers": ["result", "stale", "handle", "clear"],
+         "text": "huey writes the error into the result slot of the failed task and of every downstream step. Requeue has to clear those stale error results, so callers holding the old handles see the new outcome and not the old failure."},
+        {"id": "MARCO-4", "area": "chords", "triggers": ["chord", "group", "member", "fan"], "requires": "ines",
+         "deferred": "Chords depend on how the counter is stored. Check the storage side with Ines first, then ask me again.",
+         "text": "When a chord member dies, the chord has already counted it and its callback receives the error in that slot. A requeued member therefore runs detached: neither it nor any later step of its own chain may report to that chord again, otherwise the callback fires early or twice. The chord itself behaves as it does today."},
+        {"id": "MARCO-5", "area": "error handler tasks", "triggers": ["handler", "on_error", "on error", "again", "reattach"],
+         "text": "on_error handlers stay attached to a requeued task and fire again if it dies again. If a handler task itself fails for good it is an ordinary task and gets its own dead letter."}
+      ]
+    },
+    "ines": {
+      "role": "Storage owner: backends, concurrency, durability and upgrades",
+      "facts": [
+        {"id": "INES-1", "area": "backends", "triggers": ["backend", "which", "redis", "sqlite", "memory", "file", "postgres", "blackhole"],
+         "text": "Memory, SQLite, file, Redis, priority Redis and the expiring Redis variants all need it. Postgres and the contrib backends are separate tickets; BlackHole just drops. Nothing may change for queues that do not opt in."},
+        {"id": "INES-2", "area": "isolation from results", "triggers": ["isolat", "namespace", "result store", "all_results", "flush", "expir", "queue name", "separat", "visib"],
+         "text": "Dead letters are their own namespace. They never show up in all_results(), result_count(), pending or scheduled, they survive flush_results(), and the expiring storages must not expire them. SQLite and Redis queues are separated by queue name, like everything else there. huey.flush() does wipe them."},
+        {"id": "INES-3", "area": "durability and upgrade", "triggers": ["durab", "restart", "persist", "upgrad", "migrat", "existing", "legacy", "old", "compat", "rolling", "counter"],
+         "text": "Entries survive a restart on the persistent backends. Existing SQLite files and queues from the current release must open without a migration step, and messages queued or scheduled by the current release run normally after the upgrade. Old messages carry no extra fields: if one dies and is requeued, give it the retries and retry_delay its task declares. (Chord counters are plain increment counters, one per chord, deleted when the last member reports.)"},
+        {"id": "INES-4", "area": "capacity and ordering", "triggers": ["capacit", "max", "evict", "full", "size", "bound", "order", "oldest", "replac", "duplicate"],
+         "text": "dead_letter_max is per queue, default 1000, None means unbounded. When full, the oldest death is evicted to make room, and concurrent deaths must never leave more than the maximum behind. There is one entry per task id: dying again replaces it and makes it the newest. Listings are oldest death first."},
+        {"id": "INES-5", "area": "concurrent callers", "triggers": ["concurr", "race", "atomic", "thread", "process", "twice", "parallel", "simultan"],
+         "text": "Operators and scripts will hit requeue and discard for the same id at once, from several threads and processes. Exactly one caller wins and the task is enqueued exactly once; the others get None or False."},
+        {"id": "INES-6", "area": "failure safety", "triggers": ["lose", "lost", "loss", "safety", "crash", "unable", "cannot", "write error", "blip"],
+         "text": "Never lose an entry: if requeue cannot get the task onto the queue for any reason, the entry stays and the error propagates. And recording must never change a task's outcome. If the entry cannot be written, log it and carry on: results, on_error and the worker behave as before."},
+        {"id": "INES-7", "area": "payload encoding", "triggers": ["serializ", "encod", "compress", "sign", "unicode", "surrogate", "pickl", "payload", "traceback", "text"],
+         "text": "Everything at rest goes through the queue's serializer, so compressed or signed queues stay that way. Store error text, not exception objects: our exception messages can contain anything, including lone surrogates from surrogateescape decoding, and some exception objects cannot be pickled."}
+      ]
+    },
+    "theo": {
+      "role": "Operator tooling owner: inspect, requeue and discard",
+      "facts": [
+        {"id": "THEO-1", "area": "identity and timing", "triggers": ["identity", "same id", "task id", "new id", "eta", "priority", "now", "timeout", "preserv", "keep"],
+         "text": "Requeue keeps the same task id, because callers hold handles to it. It puts the task on the queue to run now: any old eta is dropped. Priority, timeout and retry_backoff are kept."},
+        {"id": "THEO-2", "area": "retry budget", "triggers": ["retr", "budget", "backoff", "delay", "attempt"],
+         "text": "A requeued task gets the retry budget it was first enqueued with, including per-call overrides, and its original retry_delay, because backoff will have inflated it. requeue_dead_letter(retries=N) overrides the count."},
+        {"id": "THEO-3", "area": "expiry on requeue", "triggers": ["expir", "deadline", "ttl", "lifetime"],
+         "text": "A relative expiry (seconds or timedelta) restarts from the requeue. An absolute datetime deadline is kept; if it has already passed, requeue raises DeadLetterExpired and leaves the entry."},
+        {"id": "THEO-4", "area": "revocation", "triggers": ["revok", "revoc", "restore"],
+         "text": "An explicit requeue clears a revocation set on that task id, so it actually runs. A revoke of the whole task type still applies."},
+        {"id": "THEO-5", "area": "removed tasks", "triggers": ["unknown", "unregist", "removed", "deploy", "missing", "registr", "renam"],
+         "text": "After a deploy some entries name tasks that no longer exist. Listing must still work (task is None, name is kept), requeue raises DeadLetterUnknownTask and keeps the entry, and discard works."},
+        {"id": "THEO-6", "area": "bulk requeue", "triggers": ["bulk", "requeue_dead_letters", "all", "many", "filter", "limit"],
+         "text": "requeue_dead_letters works oldest first. task= takes a task function and filters on it; limit counts tasks actually requeued. Entries that cannot be requeued are skipped and left where they are. The return value is the number requeued."},
+        {"id": "THEO-7", "area": "death count", "triggers": ["death", "count", "how many", "poison"],
+         "text": "deaths counts how many times that task id has died, across requeues: 1 the first time, 2 when a requeued run fails for good again."}
+      ]
+    }
+  },
+  "notices": [
+    {"id": "UPD-1", "from": "priya", "after_questions": 4, "title": "INC-31 closed: requeue gets a poison guard",
+     "body": "This amends API-9. New argument Huey(..., dead_letter_max_deaths=3); None disables it. requeue_dead_letter gains force=False. Once an entry's deaths has reached the maximum, requeue raises huey.exceptions.DeadLetterPoisoned (a DeadLetterError) and leaves the entry, unless force=True. requeue_dead_letters skips such entries. Discard still works on them."}
+  ]
+}

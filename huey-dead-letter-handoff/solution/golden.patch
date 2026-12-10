@@ -1,0 +1,689 @@
+diff --git a/huey/api.py b/huey/api.py
+index 23fade6..afb2ae6 100644
+--- a/huey/api.py
++++ b/huey/api.py
+@@ -16,8 +16,14 @@ from functools import wraps
+ from huey import signals as S
+ from huey.constants import EmptyData
+ from huey.consumer import Consumer
++from huey.deadletter import DeadLetter
+ from huey.exceptions import CancelExecution
+ from huey.exceptions import ConfigurationError
++from huey.exceptions import DeadLetterError
++from huey.exceptions import DeadLetterExpired
++from huey.exceptions import DeadLetterPoisoned
++from huey.exceptions import DeadLetterUnknownTask
++from huey.exceptions import HueyException
+ from huey.exceptions import RateLimitExceeded
+ from huey.exceptions import RETRYING_EXCEPTIONS
+ from huey.exceptions import ResultTimeout
+@@ -95,12 +101,17 @@ class Huey(object):
+     def __init__(self, name='huey', results=True, store_none=False, utc=True,
+                  immediate=False, serializer=None, compression=False,
+                  use_zlib=False, immediate_use_memory=True, storage_class=None,
+-                 store_intermediate_errors=True, **storage_kwargs):
++                 store_intermediate_errors=True, dead_letter=False,
++                 dead_letter_max=1000, dead_letter_max_deaths=3,
++                 **storage_kwargs):
+ 
+         self.name = name
+         self.results = results
+         self.store_none = store_none
+         self.store_intermediate_errors = store_intermediate_errors
++        self.dead_letter = dead_letter
++        self.dead_letter_max = dead_letter_max
++        self.dead_letter_max_deaths = dead_letter_max_deaths
+         self.utc = utc
+         self._immediate = immediate
+         self.immediate_use_memory = immediate_use_memory
+@@ -299,7 +310,10 @@ class Huey(object):
+ 
+     def deserialize_task(self, data):
+         message = self.serializer.deserialize(data)
+-        return self._registry.create_task(message)
++        task = self._registry.create_task(message)
++        if task.origin is None:
++            task.origin = (task.default_retries, task.default_retry_delay)
++        return task
+ 
+     def enqueue(self, task):
+         if isinstance(task, group):
+@@ -307,6 +321,9 @@ class Huey(object):
+         elif isinstance(task, chord):
+             return self._enqueue_chord(task)
+ 
++        if task.origin is None:
++            task.origin = (task.retries, task.retry_delay)
++
+         # Resolve the expiration time when the task is enqueued.
+         if task.expires:
+             task.resolve_expires(self.utc)
+@@ -423,6 +440,9 @@ class Huey(object):
+         elif task.expires_resolved and task.expires_resolved < timestamp:
+             logger.info('Task %s expired, not executing.', task)
+             self._emit(S.SIGNAL_EXPIRED, task)
++            if task.last_failure is not None:
++                self._record_dead_letter(task, 'expired',
++                                         *task.last_failure[1:])
+             self._abort_chord_member(task, SKIPPED)
+         else:
+             logger.info('Executing %s', task)
+@@ -442,6 +462,7 @@ class Huey(object):
+         exception = None
+         retry_eta = None
+         task_value = None
++        death_reason = None
+ 
+         if task.timeout:
+             task._deadline = start + task.timeout
+@@ -459,6 +480,7 @@ class Huey(object):
+             logger.warning('Task %s timed out after %ss.', task.id,
+                            task.timeout)
+             exception = exc
++            death_reason = 'timeout'
+             self._emit(S.SIGNAL_TIMEOUT, task)
+         except RateLimitExceeded as exc:
+             delay = task.retry_delay or exc.delay
+@@ -471,6 +493,7 @@ class Huey(object):
+             else:
+                 logger.info('Task %s rate-limited on "%s"', task.id, exc.key)
+             exception = exc
++            death_reason = 'rate-limited'
+             self._emit(S.SIGNAL_RATE_LIMITED, task)
+         except TaskLockedException as exc:
+             logger.warning('Task %s not run, %s.', task.id, exc)
+@@ -499,6 +522,7 @@ class Huey(object):
+         except Exception as exc:
+             logger.exception('Unhandled exception in task %s.', task.id)
+             exception = exc
++            death_reason = 'error'
+             self._emit(S.SIGNAL_ERROR, task, exc)
+         else:
+             logger.info('%s executed in %0.3fs', task, duration)
+@@ -521,6 +545,16 @@ class Huey(object):
+                 self._check_chord(task.chord_config, task_value)
+         else:
+             final = not task.retries
++            task.last_failure = None
++            if death_reason and self._captures_dead_letters(task):
++                info = self.build_error_result(task, exception)
++                failure = (death_reason, info['error'], info['traceback'])
++                if final:
++                    # Recorded before on_error is enqueued, so the handler
++                    # can look the entry up.
++                    self._record_dead_letter(task, *failure)
++                else:
++                    task.last_failure = failure
+             surface = final or (self.store_intermediate_errors and
+                                 not isinstance(exception, RETRYING_EXCEPTIONS))
+             if surface:
+@@ -606,6 +640,124 @@ class Huey(object):
+                 logger.exception('Unhandled exception calling post-execute '
+                                  'hook %s for %s.', name, task)
+ 
++    def _captures_dead_letters(self, task):
++        if isinstance(task, PeriodicTask):
++            return False
++        if task.dead_letter is None:
++            return bool(self.dead_letter)
++        return bool(task.dead_letter)
++
++    def _record_dead_letter(self, task, reason, error, tb):
++        if not self._captures_dead_letters(task):
++            return
++        try:
++            task.deaths = (task.deaths or 0) + 1
++            record = (task.id, self._registry.create_message(task), reason,
++                      error, tb, task.deaths, self._get_timestamp())
++            self.storage.dead_put(task.id,
++                                  self.serializer.serialize(record),
++                                  time.time(), self.dead_letter_max)
++        except Exception:
++            # Never let bookkeeping change the outcome of the task.
++            logger.exception('Unable to record dead letter for %s.',
++                             task.id)
++            return
++        self._emit(S.SIGNAL_DEAD, task)
++
++    def _load_dead_letter(self, data):
++        record = self.serializer.deserialize(data)
++        task_id, message, reason, error, tb, deaths, died_at = record
++        try:
++            task = self._registry.create_task(message)
++        except HueyException:
++            task = None
++        return DeadLetter(task_id, message.name, task, reason, error, tb,
++                          deaths, died_at)
++
++    def dead_letters(self, limit=None):
++        accum = []
++        for data in self.storage.dead_items(limit):
++            try:
++                accum.append(self._load_dead_letter(data))
++            except Exception:
++                logger.exception('Unable to deserialize dead letter.')
++        return accum
++
++    def get_dead_letter(self, task_id):
++        data = self.storage.dead_get(task_id)
++        if data is not None:
++            return self._load_dead_letter(data)
++
++    def dead_letter_count(self):
++        return self.storage.dead_size()
++
++    def discard_dead_letter(self, task_id):
++        return self.storage.dead_pop(task_id) is not None
++
++    def flush_dead_letters(self):
++        self.storage.dead_flush()
++
++    def requeue_dead_letter(self, task_id, retries=None, force=False):
++        # Claim first, so concurrent callers cannot enqueue the task twice.
++        claimed = self.storage.dead_pop(task_id)
++        if claimed is None:
++            return None
++        data, score = claimed
++        try:
++            task = self._revive(self._load_dead_letter(data), retries, force)
++            step = task
++            while step is not None:
++                # The chord has already counted this branch as failed.
++                step.chord_config = None
++                self.delete(step.id)
++                step = step.on_complete
++            self.restore_by_id(task.id)
++            result = self.enqueue(task)
++        except BaseException:
++            self.storage.dead_put(task_id, data, score, None)
++            raise
++        return result if self.results else True
++
++    def _revive(self, letter, retries, force):
++        task = letter.task
++        if task is None:
++            raise DeadLetterUnknownTask('%s is not registered' % letter.name)
++        limit = self.dead_letter_max_deaths
++        if not force and limit is not None and letter.deaths >= limit:
++            raise DeadLetterPoisoned('%s has died %s times'
++                                     % (letter.id, letter.deaths))
++        if isinstance(task.expires, datetime.datetime):
++            if task.resolve_expires(self.utc) <= self._get_timestamp():
++                raise DeadLetterExpired('%s passed its deadline' % letter.id)
++        budget = task.origin or (task.default_retries,
++                                 task.default_retry_delay)
++        task.retries, task.retry_delay = budget
++        if retries is not None:
++            task.retries = retries
++        task.eta = None
++        task.last_failure = None
++        return task
++
++    def requeue_dead_letters(self, task=None, limit=None):
++        name = None
++        if task is not None:
++            if isinstance(task, TaskWrapper):
++                task = task.task_class
++            name = self._registry.task_to_string(task)
++        count = 0
++        # Snapshot first: in immediate mode a task may die again at once.
++        for letter in self.dead_letters():
++            if limit is not None and count >= limit:
++                break
++            if name is not None and letter.name != name:
++                continue
++            try:
++                if self.requeue_dead_letter(letter.id) is not None:
++                    count += 1
++            except DeadLetterError as exc:
++                logger.warning('Not requeueing %s: %s', letter.id, exc)
++        return count
++
+     def build_error_result(self, task, exception):
+         tb = ''.join(traceback.format_exception(
+             type(exception), exception, exception.__traceback__))
+@@ -793,6 +945,7 @@ class Huey(object):
+ 
+ 
+ class Task(object):
++    dead_letter = None
+     default_expires = None
+     default_priority = None
+     default_retries = 0
+@@ -803,7 +956,8 @@ class Task(object):
+     def __init__(self, args=None, kwargs=None, id=None, eta=None, retries=None,
+                  retry_delay=None, priority=None, expires=None,
+                  on_complete=None, on_error=None, expires_resolved=None,
+-                 timeout=None, chord_config=None, retry_backoff=None):
++                 timeout=None, chord_config=None, retry_backoff=None,
++                 origin=None, last_failure=None, deaths=None):
+         self.name = type(self).__name__
+         self.args = () if args is None else args
+         self.kwargs = {} if kwargs is None else kwargs
+@@ -821,6 +975,9 @@ class Task(object):
+         self.expires_resolved = expires_resolved
+         self.timeout = timeout if timeout is not None else self.default_timeout
+         self.chord_config = chord_config
++        self.origin = origin
++        self.last_failure = last_failure
++        self.deaths = deaths
+         self._deadline = None
+ 
+         self.on_complete = on_complete
+diff --git a/huey/deadletter.py b/huey/deadletter.py
+new file mode 100644
+index 0000000..386d93e
+--- /dev/null
++++ b/huey/deadletter.py
+@@ -0,0 +1,18 @@
++class DeadLetter(object):
++    """A task that failed for good. ``task`` is None if no longer registered."""
++    __slots__ = ('id', 'name', 'task', 'reason', 'error', 'traceback',
++                 'deaths', 'died_at')
++
++    def __init__(self, id, name, task, reason, error, traceback, deaths,
++                 died_at):
++        self.id = id
++        self.name = name
++        self.task = task
++        self.reason = reason
++        self.error = error
++        self.traceback = traceback
++        self.deaths = deaths
++        self.died_at = died_at
++
++    def __repr__(self):
++        return '<DeadLetter: %s %s (%s)>' % (self.name, self.id, self.reason)
+diff --git a/huey/exceptions.py b/huey/exceptions.py
+index a9a09fd..82dd863 100644
+--- a/huey/exceptions.py
++++ b/huey/exceptions.py
+@@ -2,6 +2,10 @@ class HueyException(Exception): pass
+ class ConfigurationError(HueyException): pass
+ class TaskLockedException(HueyException): pass
+ class ResultTimeout(HueyException): pass
++class DeadLetterError(HueyException): pass
++class DeadLetterExpired(DeadLetterError): pass
++class DeadLetterPoisoned(DeadLetterError): pass
++class DeadLetterUnknownTask(DeadLetterError): pass
+ class TaskTimeout(HueyException): pass
+ 
+ class RateLimitExceeded(HueyException):
+diff --git a/huey/registry.py b/huey/registry.py
+index b88645a..283d269 100644
+--- a/huey/registry.py
++++ b/huey/registry.py
+@@ -7,7 +7,8 @@ from huey.utils import ChordConfig
+ Message = namedtuple('Message', ('id', 'name', 'eta', 'retries', 'retry_delay',
+                                  'priority', 'args', 'kwargs', 'on_complete',
+                                  'on_error', 'expires', 'expires_resolved',
+-                                 'timeout', 'chord_config', 'retry_backoff'))
++                                 'timeout', 'chord_config', 'retry_backoff',
++                                 'origin', 'last_failure', 'deaths'))
+ 
+ # Automatically set missing parameters to None. This is kind-of a hack, but it
+ # allows us to add new parameters while continuing to be able to handle
+@@ -91,7 +92,10 @@ class Registry(object):
+             task.expires_resolved,
+             task.timeout,
+             chord_config,
+-            task.retry_backoff)
++            task.retry_backoff,
++            task.origin,
++            task.last_failure,
++            task.deaths)
+ 
+     def create_task(self, message):
+         TaskClass = self.string_to_task(message.name)
+@@ -124,7 +128,10 @@ class Registry(object):
+             message.expires_resolved,
+             message.timeout,
+             chord_config,
+-            message.retry_backoff)
++            message.retry_backoff,
++            message.origin,
++            message.last_failure,
++            message.deaths)
+ 
+     @property
+     def periodic_tasks(self):
+diff --git a/huey/signals.py b/huey/signals.py
+index a98cf1a..5e4513f 100644
+--- a/huey/signals.py
++++ b/huey/signals.py
+@@ -5,6 +5,7 @@ import logging
+ logger = logging.getLogger('huey')
+ 
+ SIGNAL_CANCELED = 'canceled'
++SIGNAL_DEAD = 'dead'
+ SIGNAL_COMPLETE = 'complete'
+ SIGNAL_ERROR = 'error'
+ SIGNAL_EXECUTING = 'executing'
+diff --git a/huey/storage.py b/huey/storage.py
+index 5f5d0dd..63e4c38 100644
+--- a/huey/storage.py
++++ b/huey/storage.py
+@@ -296,6 +296,32 @@ class BaseStorage(object):
+         """
+         raise NotImplementedError
+ 
++    # Dead letters are kept apart from the queue, schedule and result store.
++    def dead_put(self, key, data, score, max_size=None):
++        """
++        Atomically insert or replace the entry for ``key``, then evict the
++        lowest-scored entries so that at most ``max_size`` remain.
++        """
++        raise NotImplementedError
++
++    def dead_get(self, key):
++        raise NotImplementedError
++
++    def dead_pop(self, key):
++        """
++        Atomically remove an entry, returning ``(data, score)`` or None.
++        """
++        raise NotImplementedError
++
++    def dead_items(self, limit=None):
++        raise NotImplementedError
++
++    def dead_size(self):
++        raise NotImplementedError
++
++    def dead_flush(self):
++        pass
++
+     def flush_all(self):
+         """
+         Remove all persistent or semi-persistent data.
+@@ -306,6 +332,7 @@ class BaseStorage(object):
+         self.flush_schedule()
+         self.flush_results()
+         self.flush_counters()
++        self.dead_flush()
+ 
+ 
+ class BlackHoleStorage(BaseStorage):
+@@ -330,6 +357,11 @@ class BlackHoleStorage(BaseStorage):
+     def result_items(self): return {}
+     def flush_results(self): pass
+     def flush_counters(self): pass
++    def dead_put(self, key, data, score, max_size=None): pass
++    def dead_get(self, key): return None
++    def dead_pop(self, key): return None
++    def dead_items(self, limit=None): return []
++    def dead_size(self): return 0
+ 
+ 
+ class MemoryStorage(BaseStorage):
+@@ -340,6 +372,7 @@ class MemoryStorage(BaseStorage):
+         self._results = {}
+         self._schedule = []
+         self._counters = {}
++        self._dead = {}
+         self._lock = threading.RLock()
+ 
+     def enqueue(self, data, priority=None):
+@@ -438,6 +471,37 @@ class MemoryStorage(BaseStorage):
+     def flush_counters(self):
+         self._counters = {}
+ 
++    def dead_put(self, key, data, score, max_size=None):
++        with self._lock:
++            self._dead[key] = (score, data)
++            if max_size is not None:
++                excess = len(self._dead) - max_size
++                oldest = sorted(self._dead, key=lambda k: self._dead[k][0])
++                for old in oldest[:max(excess, 0)]:
++                    del self._dead[old]
++
++    def dead_get(self, key):
++        with self._lock:
++            item = self._dead.get(key)
++        return None if item is None else item[1]
++
++    def dead_pop(self, key):
++        with self._lock:
++            item = self._dead.pop(key, None)
++        return None if item is None else (item[1], item[0])
++
++    def dead_items(self, limit=None):
++        with self._lock:
++            items = sorted(self._dead.values(), key=lambda item: item[0])
++        return [data for _, data in items][:limit]
++
++    def dead_size(self):
++        return len(self._dead)
++
++    def dead_flush(self):
++        with self._lock:
++            self._dead = {}
++
+ 
+ # A custom lua script to pass to redis that will read tasks from the schedule
+ # and atomically pop them from the sorted set and return them. It won't return
+@@ -450,6 +514,31 @@ if #res and redis.call('zremrangebyscore', KEYS[1], '-inf', unix_ts) == #res the
+ end"""
+ 
+ 
++DEAD_PUT_LUA = """\
++redis.call('hset', KEYS[1], ARGV[1], ARGV[2])
++redis.call('zadd', KEYS[2], ARGV[3], ARGV[1])
++local max_size = tonumber(ARGV[4])
++if max_size >= 0 then
++    local excess = redis.call('zcard', KEYS[2]) - max_size
++    if excess > 0 then
++        for _, key in ipairs(redis.call('zrange', KEYS[2], 0, excess - 1)) do
++            redis.call('hdel', KEYS[1], key)
++            redis.call('zrem', KEYS[2], key)
++        end
++    end
++end"""
++
++DEAD_POP_LUA = """\
++local data = redis.call('hget', KEYS[1], ARGV[1])
++if not data then
++    return nil
++end
++local score = redis.call('zscore', KEYS[2], ARGV[1])
++redis.call('hdel', KEYS[1], ARGV[1])
++redis.call('zrem', KEYS[2], ARGV[1])
++return {data, score}"""
++
++
+ class RedisStorage(BaseStorage):
+     priority = False  # Use PriorityRedisStorage instead. Requires Redis>=5.0.
+     redis_client = Redis
+@@ -484,12 +573,16 @@ class RedisStorage(BaseStorage):
+         self.conn = self.redis_client(connection_pool=connection_pool)
+         self.connection_params = connection_params
+         self._pop = self.conn.register_script(SCHEDULE_POP_LUA)
++        self._dead_put = self.conn.register_script(DEAD_PUT_LUA)
++        self._dead_pop = self.conn.register_script(DEAD_POP_LUA)
+ 
+         self.name = self.clean_name(name) if clean_name else name
+         self.queue_key = 'huey.redis.%s' % self.name
+         self.schedule_key = 'huey.schedule.%s' % self.name
+         self.result_key = 'huey.results.%s' % self.name
+         self.counter_key = 'huey.counters.%s' % self.name
++        self.dead_key = 'huey.dead.%s' % self.name
++        self.dead_order_key = 'huey.deadorder.%s' % self.name
+         self.notify_prefix = 'huey.notify.%s.' % self.name
+         self.notify_result = notify_result
+         self.notify_result_ttl = notify_result_ttl
+@@ -656,6 +749,38 @@ class RedisStorage(BaseStorage):
+         self.conn.delete(self.counter_key)
+ 
+ 
++    @property
++    def _dead_keys(self):
++        return [self.dead_key, self.dead_order_key]
++
++    def dead_put(self, key, data, score, max_size=None):
++        self._dead_put(keys=self._dead_keys, args=[
++            key, data, repr(score), -1 if max_size is None else max_size])
++
++    def dead_get(self, key):
++        return self.conn.hget(self.dead_key, key)
++
++    def dead_pop(self, key):
++        item = self._dead_pop(keys=self._dead_keys, args=[key])
++        if item:
++            return item[0], float(item[1])
++
++    def dead_items(self, limit=None):
++        stop = -1 if limit is None else limit - 1
++        if limit == 0:
++            return []
++        keys = self.conn.zrange(self.dead_order_key, 0, stop)
++        if not keys:
++            return []
++        return [d for d in self.conn.hmget(self.dead_key, keys) if d]
++
++    def dead_size(self):
++        return self.conn.zcard(self.dead_order_key)
++
++    def dead_flush(self):
++        self.conn.delete(*self._dead_keys)
++
++
+ class RedisExpireStorage(RedisStorage):
+     # Redis storage subclass that adds expiration to task result values. Since
+     # the Redis server handles deleting our results after the expiration time,
+@@ -870,8 +995,14 @@ class SqliteStorage(BaseSqlStorage):
+                      'queue text not null, key text not null, '
+                      'value integer not null default 0, '
+                      'primary key(queue, key))')
++    table_dead = ('create table if not exists dead_letter ('
++                  'id integer not null primary key, queue text not null, '
++                  'key text not null, data blob not null, '
++                  'score real not null, unique(queue, key))')
++    index_dead = ('create index if not exists dead_letter_queue_score '
++                  'on dead_letter (queue, score, id)')
+     ddl = [table_kv, table_sched, index_sched, table_task, index_task,
+-           table_counter, drop_index_task]
++           table_counter, drop_index_task, table_dead, index_dead]
+ 
+     def __init__(self, name='huey', filename='huey.db', cache_mb=8,
+                  fsync=None, journal_mode='wal', timeout=5, strict_fifo=False,
+@@ -1076,6 +1207,48 @@ class SqliteStorage(BaseSqlStorage):
+     def flush_counters(self):
+         self.sql('delete from counter where queue=?', (self.name,), True)
+ 
++    def dead_put(self, key, data, score, max_size=None):
++        with self.db(commit=True) as curs:
++            curs.execute('insert or replace into dead_letter '
++                         '(queue, key, data, score) values (?, ?, ?, ?)',
++                         (self.name, key, self.to_blob(data), score))
++            if max_size is not None:
++                curs.execute(
++                    'delete from dead_letter where id in ('
++                    'select id from dead_letter where queue = ? '
++                    'order by score desc, id desc limit -1 offset ?)',
++                    (self.name, max_size))
++
++    def dead_get(self, key):
++        rows = self.sql('select data from dead_letter where queue = ? and '
++                        'key = ?', (self.name, key), results=True)
++        if rows:
++            return bytes(rows[0][0])
++
++    def dead_pop(self, key):
++        with self.db(commit=True) as curs:
++            curs.execute('select id, data, score from dead_letter where '
++                         'queue = ? and key = ?', (self.name, key))
++            row = curs.fetchone()
++            if row is None:
++                return None
++            curs.execute('delete from dead_letter where id = ?', (row[0],))
++        return bytes(row[1]), row[2]
++
++    def dead_items(self, limit=None):
++        rows = self.sql('select data from dead_letter where queue = ? '
++                        'order by score, id limit ?',
++                        (self.name, -1 if limit is None else limit),
++                        results=True)
++        return [bytes(data) for data, in rows]
++
++    def dead_size(self):
++        return self.sql('select count(*) from dead_letter where queue = ?',
++                        (self.name,), results=True)[0][0]
++
++    def dead_flush(self):
++        self.sql('delete from dead_letter where queue = ?', (self.name,), True)
++
+ 
+ class CySqliteStorage(SqliteStorage):
+     def __init__(self, name='huey', filename='huey.db', pragmas=None,
+@@ -1401,6 +1574,7 @@ class FileStorage(BaseStorage):
+         self.schedule_path = os.path.join(self.path, 'schedule')
+         self.result_path = os.path.join(self.path, 'results')
+         self.counter_path = os.path.join(self.path, 'counters')
++        self.dead_path = os.path.join(self.path, 'dead')
+         self.levels = levels
+ 
+         if use_thread_lock:
+@@ -1651,3 +1825,63 @@ class FileStorage(BaseStorage):
+ 
+     def flush_counters(self):
+         self._flush_dir(self.counter_path)
++
++    def _dead_filename(self, key):
++        return os.path.join(self.dead_path,
++                            hashlib.md5(key.encode('utf8')).hexdigest())
++
++    def _dead_read(self, filename):
++        try:
++            with open(filename, 'rb') as fh:
++                data = fh.read()
++        except FileNotFoundError:
++            return None
++        score, = struct.unpack('>d', data[:8])
++        return score, data[8:]
++
++    def _dead_all(self):
++        # Caller holds the lock.
++        items = []
++        for name in self._get_sorted_filenames(self.dead_path):
++            filename = os.path.join(self.dead_path, name)
++            score, data = self._dead_read(filename)
++            items.append((score, filename, data))
++        return sorted(items)
++
++    def dead_put(self, key, data, score, max_size=None):
++        filename = self._dead_filename(key)
++        with self.lock:
++            os.makedirs(self.dead_path, exist_ok=True)
++            with open(filename + '.tmp', 'wb') as fh:
++                fh.write(struct.pack('>d', score) + data)
++            os.replace(filename + '.tmp', filename)
++            if max_size is not None:
++                items = self._dead_all()
++                for _, old, _ in items[:max(len(items) - max_size, 0)]:
++                    os.unlink(old)
++
++    def dead_get(self, key):
++        with self.lock:
++            item = self._dead_read(self._dead_filename(key))
++        return None if item is None else item[1]
++
++    def dead_pop(self, key):
++        filename = self._dead_filename(key)
++        with self.lock:
++            item = self._dead_read(filename)
++            if item is None:
++                return None
++            os.unlink(filename)
++        return item[1], item[0]
++
++    def dead_items(self, limit=None):
++        with self.lock:
++            items = self._dead_all()
++        return [data for _, _, data in items][:limit]
++
++    def dead_size(self):
++        return len(self._get_sorted_filenames(self.dead_path))
++
++    def dead_flush(self):
++        with self.lock:
++            self._flush_dir(self.dead_path)

@@ -1,0 +1,50 @@
+#!/usr/bin/env python3
+"""Search team records, read them, and ask colleagues questions."""
+
+import argparse
+import json
+import os
+import sys
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="workplace", description=__doc__)
+    sub = parser.add_subparsers(dest="command", required=True)
+    sub.add_parser("people", help="who owns what")
+    sub.add_parser("inbox", help="messages colleagues have sent you")
+    sub.add_parser("search", help="records containing every word").add_argument("query", nargs="+")
+    sub.add_parser("read", help="one record by ID").add_argument("id")
+    ask = sub.add_parser("ask", help="ask a colleague a specific question")
+    ask.add_argument("person")
+    ask.add_argument("question", nargs="+")
+    args = parser.parse_args(argv)
+
+    root = os.environ.get("WORKPLACE_URL", "http://workplace:8172")
+    if args.command == "ask":
+        body = json.dumps({"person": args.person, "question": " ".join(args.question)})
+        request = Request(root + "/ask", data=body.encode(),
+                          headers={"Content-Type": "application/json"})
+    elif args.command == "search":
+        request = root + "/search?" + urlencode({"q": " ".join(args.query)})
+    elif args.command == "read":
+        request = root + "/read?" + urlencode({"id": args.id})
+    else:
+        request = root + "/" + args.command
+
+    try:
+        with urlopen(request, timeout=10) as response:
+            print(json.dumps(json.load(response), indent=2, ensure_ascii=False))
+    except HTTPError as error:
+        print(error.read().decode(), file=sys.stderr)
+        return 2
+    except URLError as error:
+        print("workplace unavailable: %s" % error.reason, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
